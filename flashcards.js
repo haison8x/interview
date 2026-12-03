@@ -1,18 +1,26 @@
 /*
  * Flash cards for the English study pages.
- * Reads the cards straight from the page's table (columns .col-phrase, .col-meaning,
+ * Reads the cards straight from a page's table (columns .col-phrase, .col-meaning,
  * optional .col-note, .col-example; group rows tr.group-row; new items tr.new-row).
- * Progress is kept per page in localStorage with a simple Leitner schedule.
+ * The "all pages" scope fetches the other study pages and mixes their cards.
+ * Progress is kept per source page in localStorage with a simple Leitner schedule,
+ * so studying a card on its own page or in the mixed deck updates the same record.
  */
 (function () {
   'use strict';
 
+  var SOURCES = [
+    { file: 'cum-tu-giao-tiep-b2.html', label: 'Cụm từ giao tiếp' },
+    { file: 'trang-tu-b2.html', label: 'Trạng từ' },
+    { file: 'collocations.html', label: 'Collocations' },
+  ];
   var PAGE = location.pathname.split('/').pop() || 'index.html';
-  var STORE_KEY = 'flashcards:v1:' + PAGE;
-  var SETTINGS_KEY = 'flashcards:v1:settings';
+  var KEY_PREFIX = 'flashcards:v1:';
+  var SETTINGS_KEY = KEY_PREFIX + 'settings';
   var DAY = 86400000;
   var INTERVALS = [0, 1, 3, 7, 14, 30]; // days until the next review, per box
   var MAX_BOX = INTERVALS.length - 1;
+  var SIZES = [10, 20, 30, 50, 0]; // 0 = every card in the scope
 
   // ---------------------------------------------------------------- storage
   var storageOk = true;
@@ -32,14 +40,26 @@
       storageOk = false;
     }
   }
-  var progress = readJson(STORE_KEY); // { cardId: { box, due, reviews, lapses } }
-  var settings = readJson(SETTINGS_KEY); // { size, direction, scope:{page:value} }
+  var stores = {}; // page -> { cardId: { box, due, reviews, lapses } }
+  function store(page) {
+    if (!stores[page]) stores[page] = readJson(KEY_PREFIX + page);
+    return stores[page];
+  }
+  function prog(card) {
+    return store(card.page)[card.id];
+  }
+  var settings = readJson(SETTINGS_KEY); // { size, direction, scope: { page: value } }
+
+  function sourceLabel(page) {
+    for (var i = 0; i < SOURCES.length; i++) if (SOURCES[i].file === page) return SOURCES[i].label;
+    return page;
+  }
 
   // ------------------------------------------------------------------ cards
-  function readCards() {
+  function readCards(doc, page) {
     var cards = [];
     var group = '';
-    var rows = document.querySelectorAll('table tbody tr');
+    var rows = doc.querySelectorAll('table tbody tr');
     for (var i = 0; i < rows.length; i++) {
       var tr = rows[i];
       if (tr.classList.contains('group-row')) {
@@ -53,6 +73,7 @@
       var phrase = cell('col-phrase');
       if (!phrase) continue;
       cards.push({
+        page: page,
         id: phrase.toLowerCase(),
         no: cell('col-stt'),
         phrase: phrase,
@@ -65,21 +86,101 @@
     }
     return cards;
   }
-  var CARDS = readCards();
-  if (!CARDS.length) return;
+  var LOCAL = readCards(document, PAGE); // cards of the page that is open (empty on index)
+  var isSourcePage = SOURCES.some(function (s) { return s.file === PAGE; });
+  if (!LOCAL.length && isSourcePage) return;
 
-  function groups() {
+  // All pages, loaded on demand.
+  var ALL = null; // array once loaded
+  var allState = 'idle'; // idle | loading | ready | error
+  var allError = '';
+  var allWaiters = [];
+  function loadAll(done) {
+    if (allState === 'ready' || allState === 'error') {
+      done();
+      return;
+    }
+    allWaiters.push(done);
+    if (allState === 'loading') return;
+    allState = 'loading';
+    var parts = SOURCES.map(function (s) {
+      if (s.file === PAGE) return Promise.resolve(LOCAL);
+      return fetch(s.file, { cache: 'no-cache' })
+        .then(function (r) {
+          if (!r.ok) throw new Error(s.file + ': HTTP ' + r.status);
+          return r.text();
+        })
+        .then(function (html) {
+          return readCards(new DOMParser().parseFromString(html, 'text/html'), s.file);
+        });
+    });
+    Promise.all(parts)
+      .then(function (lists) {
+        ALL = [].concat.apply([], lists);
+        allState = 'ready';
+      })
+      .catch(function (err) {
+        allState = 'error';
+        allError = String(err && err.message ? err.message : err);
+      })
+      .then(function () {
+        var w = allWaiters;
+        allWaiters = [];
+        w.forEach(function (f) { f(); });
+      });
+  }
+
+  // ------------------------------------------------------------------ scopes
+  // 'all' = this page, 'new', 'group:<name>' = this page;
+  // 'allpages', 'page:<file>' = loaded from all pages.
+  function needsAll(scope) {
+    return scope === 'allpages' || scope.indexOf('page:') === 0;
+  }
+  function scopeCards(scope) {
+    if (needsAll(scope)) {
+      if (allState !== 'ready') return null;
+      if (scope === 'allpages') return ALL;
+      var file = scope.slice(5);
+      return ALL.filter(function (c) { return c.page === file; });
+    }
+    if (scope === 'new') return LOCAL.filter(function (c) { return c.isNew; });
+    if (scope.indexOf('group:') === 0) {
+      var g = scope.slice(6);
+      return LOCAL.filter(function (c) { return c.group === g; });
+    }
+    return LOCAL;
+  }
+  function scopePages(scope) {
+    if (scope === 'allpages') return SOURCES.map(function (s) { return s.file; });
+    if (scope.indexOf('page:') === 0) return [scope.slice(5)];
+    return [PAGE];
+  }
+  function localGroups() {
     var seen = [];
-    CARDS.forEach(function (c) {
+    LOCAL.forEach(function (c) {
       if (c.group && seen.indexOf(c.group) < 0) seen.push(c.group);
     });
     return seen;
   }
-  function inScope(card, scope) {
-    if (scope === 'new') return card.isNew;
-    if (scope.indexOf('group:') === 0) return card.group === scope.slice(6);
-    return true;
+  function validScope(s) {
+    if (!s) return false;
+    if (s === 'allpages') return true;
+    if (s.indexOf('page:') === 0) return !isSourcePage;
+    if (!isSourcePage) return false;
+    if (s === 'all') return true;
+    if (s === 'new') return LOCAL.some(function (c) { return c.isNew; });
+    if (s.indexOf('group:') === 0) return localGroups().indexOf(s.slice(6)) >= 0;
+    return false;
   }
+  function scopeValue() {
+    var s = settings.scope && settings.scope[PAGE];
+    return validScope(s) ? s : isSourcePage ? 'all' : 'allpages';
+  }
+  function sizeValue() {
+    return SIZES.indexOf(settings.size) >= 0 ? settings.size : 20;
+  }
+
+  // -------------------------------------------------------------- scheduling
   function endOfToday() {
     var d = new Date();
     d.setHours(23, 59, 59, 999);
@@ -90,13 +191,12 @@
     d.setHours(0, 0, 0, 0);
     return d.getTime();
   }
-  function stats(scope) {
+  function stats(cards) {
     var s = { total: 0, studied: 0, due: 0, unseen: 0, mastered: 0 };
     var end = endOfToday();
-    CARDS.forEach(function (c) {
-      if (!inScope(c, scope)) return;
+    cards.forEach(function (c) {
       s.total++;
-      var p = progress[c.id];
+      var p = prog(c);
       if (!p) {
         s.unseen++;
         return;
@@ -107,39 +207,60 @@
     });
     return s;
   }
-  function buildSession(scope, size) {
-    var end = endOfToday();
-    var scoped = CARDS.filter(function (c) {
-      return inScope(c, scope);
+  // Interleave cards of different pages so a mixed session is not all one kind.
+  function interleave(cards) {
+    var byPage = {};
+    var order = [];
+    cards.forEach(function (c) {
+      if (!byPage[c.page]) {
+        byPage[c.page] = [];
+        order.push(c.page);
+      }
+      byPage[c.page].push(c);
     });
-    var due = scoped
+    var out = [];
+    for (var i = 0; out.length < cards.length; i++) {
+      order.forEach(function (p) {
+        if (i < byPage[p].length) out.push(byPage[p][i]);
+      });
+    }
+    return out;
+  }
+  function buildSession(cards, size) {
+    var end = endOfToday();
+    var limit = size > 0 ? size : cards.length;
+    var due = cards
       .filter(function (c) {
-        return progress[c.id] && progress[c.id].due <= end;
+        var p = prog(c);
+        return p && p.due <= end;
       })
       .sort(function (a, b) {
-        return progress[a.id].due - progress[b.id].due;
+        return prog(a).due - prog(b).due;
       });
-    var unseen = scoped.filter(function (c) {
-      return !progress[c.id];
-    });
-    var picked = due.concat(unseen).slice(0, size);
+    var unseen = interleave(
+      cards.filter(function (c) {
+        return !prog(c);
+      })
+    );
+    var picked = due.concat(unseen).slice(0, limit);
     var extra = false;
     if (!picked.length) {
       // Nothing due and nothing new: extra practice, weakest cards first.
       extra = true;
-      picked = scoped
+      picked = cards
         .slice()
         .sort(function (a, b) {
-          var pa = progress[a.id];
-          var pb = progress[b.id];
+          var pa = prog(a);
+          var pb = prog(b);
           return pa.box - pb.box || pa.due - pb.due;
         })
-        .slice(0, size);
+        .slice(0, limit);
     }
     return { cards: picked, extra: extra };
   }
   function nextBox(card, rating) {
-    var box = progress[card.id] ? progress[card.id].box : 0;
+    var p = prog(card);
+    var box = p ? p.box : 0;
     if (rating === 1) return 0;
     if (rating === 2) return Math.min(box + 1, MAX_BOX);
     return Math.min(box + 2, MAX_BOX);
@@ -151,13 +272,14 @@
     return days + ' ngày';
   }
   function rate(card, rating) {
-    var p = progress[card.id] || { box: 0, due: 0, reviews: 0, lapses: 0 };
+    var s = store(card.page);
+    var p = s[card.id] || { box: 0, due: 0, reviews: 0, lapses: 0 };
     p.box = nextBox(card, rating);
     p.reviews++;
     if (rating === 1) p.lapses++;
     p.due = rating === 1 ? Date.now() : startOfToday() + INTERVALS[p.box] * DAY;
-    progress[card.id] = p;
-    writeJson(STORE_KEY, progress);
+    s[card.id] = p;
+    writeJson(KEY_PREFIX + card.page, s);
   }
 
   // ----------------------------------------------------------------- speech
@@ -189,10 +311,10 @@
 
   // ----------------------------------------------------------------- styles
   var css =
-    '.fc-open-btn{padding:9px 14px;background:#059669;color:#fff;border:none;border-radius:8px;font-size:.9rem;font-weight:600;cursor:pointer}' +
+    '.fc-open-btn{padding:9px 14px;background:#059669;color:#fff;border:none;border-radius:8px;font-size:.9rem;font-weight:600;cursor:pointer;font-family:inherit}' +
     '.fc-open-btn:hover{background:#047857}' +
     '.fc-overlay{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;padding:12px;z-index:1000}' +
-    '.fc-dialog{background:#fff;color:#1f2937;width:min(640px,100%);max-height:92vh;overflow:auto;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.25);font-family:inherit}' +
+    '.fc-dialog{background:#fff;color:#1f2937;width:min(640px,100%);max-height:92vh;overflow:auto;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.25);font-family:inherit;line-height:1.5}' +
     '.fc-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid #e5e7eb}' +
     '.fc-head h2{margin:0;font-size:1.1rem}' +
     '.fc-x{background:none;border:none;font-size:1.6rem;line-height:1;cursor:pointer;color:#6b7280;padding:0 4px}' +
@@ -202,14 +324,16 @@
     '.fc-stat b{display:block;font-size:1.25rem;color:#1e3a8a}' +
     '.fc-stat span{font-size:.78rem;color:#6b7280}' +
     '.fc-field{display:block;margin-bottom:12px;font-size:.9rem;font-weight:600}' +
-    '.fc-field select{display:block;width:100%;margin-top:4px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem;font-weight:400;background:#fff}' +
+    '.fc-field select{display:block;width:100%;margin-top:4px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem;font-weight:400;background:#fff;color:#1f2937}' +
     '.fc-hint{font-size:.88rem;color:#4b5563;background:#eff6ff;border-left:4px solid #1d4ed8;border-radius:6px;padding:8px 12px;margin:4px 0 16px}' +
-    '.fc-primary{width:100%;padding:12px;background:#1d4ed8;color:#fff;border:none;border-radius:10px;font-size:1rem;font-weight:600;cursor:pointer}' +
+    '.fc-error{font-size:.88rem;color:#991b1b;background:#fef2f2;border-left:4px solid #dc2626;border-radius:6px;padding:8px 12px;margin:0 0 16px}' +
+    '.fc-primary{width:100%;padding:12px;background:#1d4ed8;color:#fff;border:none;border-radius:10px;font-size:1rem;font-weight:600;cursor:pointer;font-family:inherit}' +
     '.fc-primary:hover{background:#1e40af}' +
     '.fc-primary:disabled{background:#94a3b8;cursor:default}' +
     '.fc-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:16px;font-size:.82rem;color:#6b7280;flex-wrap:wrap}' +
-    '.fc-danger{background:none;border:1px solid #fca5a5;color:#b91c1c;border-radius:8px;padding:6px 10px;font-size:.85rem;cursor:pointer}' +
+    '.fc-danger{background:none;border:1px solid #fca5a5;color:#b91c1c;border-radius:8px;padding:6px 10px;font-size:.85rem;cursor:pointer;font-family:inherit}' +
     '.fc-danger:hover{background:#fef2f2}' +
+    '.fc-plain{background:none;border:1px solid #cbd5e1;color:#1f2937;border-radius:8px;padding:10px;font-size:.92rem;cursor:pointer;font-family:inherit}' +
     '.fc-meta{display:flex;justify-content:space-between;font-size:.82rem;color:#6b7280;margin-bottom:10px;gap:8px}' +
     '.fc-bar{height:4px;background:#e5e7eb;border-radius:2px;margin-bottom:14px;overflow:hidden}' +
     '.fc-bar i{display:block;height:100%;background:#1d4ed8}' +
@@ -224,7 +348,7 @@
     '.fc-say{background:none;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;font-size:.85rem;padding:2px 8px;margin-left:6px;vertical-align:middle}' +
     '.fc-actions{display:grid;gap:8px;margin-top:14px}' +
     '.fc-rates{grid-template-columns:repeat(3,1fr)}' +
-    '.fc-rate{padding:10px 6px;border:none;border-radius:10px;font-size:.92rem;font-weight:600;cursor:pointer;color:#fff}' +
+    '.fc-rate{padding:10px 6px;border:none;border-radius:10px;font-size:.92rem;font-weight:600;cursor:pointer;color:#fff;font-family:inherit}' +
     '.fc-rate small{display:block;font-weight:400;font-size:.75rem;opacity:.9}' +
     '.fc-r1{background:#dc2626}.fc-r2{background:#2563eb}.fc-r3{background:#059669}' +
     '.fc-kbd{font-size:.75rem;color:#6b7280;text-align:center;margin-top:10px}' +
@@ -255,7 +379,7 @@
   // ----------------------------------------------------------------- dialog
   var overlay = null;
   var body = null;
-  var session = null; // { queue, index, flipped, again, good, done, total, extra }
+  var session = null; // { queue, index, flipped, again, seen, total, extra, scope }
   var lastFocus = null;
 
   function open() {
@@ -287,18 +411,11 @@
     if (lastFocus && lastFocus.focus) lastFocus.focus();
   }
 
-  function scopeValue() {
-    var s = (settings.scope && settings.scope[PAGE]) || 'all';
-    if (s === 'new' && !CARDS.some(function (c) { return c.isNew; })) return 'all';
-    if (s.indexOf('group:') === 0 && groups().indexOf(s.slice(6)) < 0) return 'all';
-    return s;
-  }
-
   function renderSetup() {
     session = null;
     body.innerHTML = '';
     var scope = scopeValue();
-    var size = settings.size || 20;
+    var size = sizeValue();
     var direction = settings.direction || 'vi-en';
 
     var scopeSel = el('select', { id: 'fc-scope' });
@@ -307,17 +424,25 @@
       if (value === scope) o.selected = true;
       scopeSel.appendChild(o);
     };
-    addOpt('all', 'Tất cả (' + CARDS.length + ')');
-    var newCount = CARDS.filter(function (c) { return c.isNew; }).length;
-    if (newCount) addOpt('new', 'Chỉ các mục mới, nền xanh (' + newCount + ')');
-    groups().forEach(function (g) {
-      var n = CARDS.filter(function (c) { return c.group === g; }).length;
-      addOpt('group:' + g, g + ' (' + n + ')');
-    });
+    if (isSourcePage) {
+      addOpt('all', 'Tất cả thẻ trang này (' + LOCAL.length + ')');
+      addOpt('allpages', 'Tất cả các trang: cụm từ + trạng từ + collocations');
+      var newCount = LOCAL.filter(function (c) { return c.isNew; }).length;
+      if (newCount) addOpt('new', 'Chỉ các mục mới, nền xanh (' + newCount + ')');
+      localGroups().forEach(function (g) {
+        var n = LOCAL.filter(function (c) { return c.group === g; }).length;
+        addOpt('group:' + g, g + ' (' + n + ')');
+      });
+    } else {
+      addOpt('allpages', 'Tất cả các trang: cụm từ + trạng từ + collocations');
+      SOURCES.forEach(function (s) {
+        addOpt('page:' + s.file, 'Chỉ ' + s.label);
+      });
+    }
 
     var sizeSel = el('select', { id: 'fc-size' });
-    [10, 20, 30, 50].forEach(function (n) {
-      var o = el('option', { value: String(n), text: n + ' thẻ' });
+    SIZES.forEach(function (n) {
+      var o = el('option', { value: String(n), text: n ? n + ' thẻ' : 'Tất cả thẻ trong phạm vi' });
       if (n === size) o.selected = true;
       sizeSel.appendChild(o);
     });
@@ -333,11 +458,46 @@
     });
 
     var statsBox = el('div', { class: 'fc-stats' });
+    var errorBox = el('p', { class: 'fc-error' });
+    errorBox.style.display = 'none';
     var startBtn = el('button', { class: 'fc-primary', text: 'Bắt đầu' });
+    var clearBtn = el('button', { class: 'fc-danger' });
+    var footText = el('span');
 
     function refresh() {
-      var s = stats(scopeSel.value);
+      var sc = scopeSel.value;
+      var multi = scopePages(sc).length > 1;
+      clearBtn.textContent = multi ? 'Xóa tiến độ cả 3 trang' : 'Xóa tiến độ học';
+      var studied = scopePages(sc).reduce(function (n, p) {
+        return n + Object.keys(store(p)).length;
+      }, 0);
+      footText.textContent = storageOk
+        ? 'Tiến độ lưu trong trình duyệt này (' + studied + ' thẻ đã học' + (multi ? ' trên cả 3 trang' : ' trên trang') + ').'
+        : 'Trình duyệt không cho lưu dữ liệu: tiến độ sẽ mất khi đóng trang.';
+
+      var cards = scopeCards(sc);
+      errorBox.style.display = 'none';
       statsBox.innerHTML = '';
+      if (!cards) {
+        if (allState === 'error') {
+          errorBox.textContent =
+            'Không tải được dữ liệu các trang khác (' + allError + '). ' +
+            'Chế độ "tất cả các trang" cần mở trang qua web (GitHub Pages hoặc một web server), không mở trực tiếp file trên máy.';
+          errorBox.style.display = '';
+          startBtn.disabled = true;
+          startBtn.textContent = 'Không dùng được';
+          return;
+        }
+        statsBox.appendChild(el('div', { class: 'fc-stat', text: 'Đang tải thẻ từ các trang…' }));
+        statsBox.firstChild.style.gridColumn = '1 / -1';
+        startBtn.disabled = true;
+        startBtn.textContent = 'Đang tải…';
+        loadAll(function () {
+          if (overlay && !session && scopeSel.isConnected) refresh();
+        });
+        return;
+      }
+      var s = stats(cards);
       [
         [s.due, 'Đến hạn ôn'],
         [s.unseen, 'Chưa học'],
@@ -346,10 +506,10 @@
       ].forEach(function (x) {
         statsBox.appendChild(el('div', { class: 'fc-stat' }, [el('b', { text: String(x[0]) }), el('span', { text: x[1] })]));
       });
-      startBtn.textContent = s.due || s.unseen ? 'Bắt đầu' : 'Ôn thêm (hôm nay đã ôn hết)';
+      startBtn.disabled = !cards.length;
+      startBtn.textContent = s.due || s.unseen ? 'Bắt đầu (' + s.total + ' thẻ trong phạm vi)' : 'Ôn thêm (hôm nay đã ôn hết)';
     }
     scopeSel.addEventListener('change', refresh);
-    refresh();
 
     startBtn.addEventListener('click', function () {
       settings.size = parseInt(sizeSel.value, 10);
@@ -357,28 +517,33 @@
       settings.scope = settings.scope || {};
       settings.scope[PAGE] = scopeSel.value;
       writeJson(SETTINGS_KEY, settings);
-      startSession(scopeSel.value, settings.size);
+      startSession(scopeSel.value);
     });
 
-    var studiedTotal = Object.keys(progress).length;
-    var clearBtn = el('button', { class: 'fc-danger', text: 'Xóa tiến độ học' });
     clearBtn.addEventListener('click', function () {
-      var n = Object.keys(progress).length;
+      var pages = scopePages(scopeSel.value);
+      var n = pages.reduce(function (acc, p) {
+        return acc + Object.keys(store(p)).length;
+      }, 0);
       if (!n) {
         window.alert('Chưa có tiến độ nào để xóa.');
         return;
       }
-      if (!window.confirm('Xóa toàn bộ tiến độ flash card của trang này (' + n + ' thẻ đã học)?\nKhông thể hoàn tác.')) return;
-      progress = {};
-      try {
-        localStorage.removeItem(STORE_KEY);
-      } catch (e) {
-        storageOk = false;
-      }
-      renderSetup();
+      var what = pages.length > 1 ? 'của cả 3 trang' : 'của trang ' + sourceLabel(pages[0]);
+      if (!window.confirm('Xóa toàn bộ tiến độ flash card ' + what + ' (' + n + ' thẻ đã học)?\nKhông thể hoàn tác.')) return;
+      pages.forEach(function (p) {
+        stores[p] = {};
+        try {
+          localStorage.removeItem(KEY_PREFIX + p);
+        } catch (e) {
+          storageOk = false;
+        }
+      });
+      refresh();
     });
 
     body.appendChild(statsBox);
+    body.appendChild(errorBox);
     body.appendChild(el('label', { class: 'fc-field', for: 'fc-scope' }, ['Phạm vi', scopeSel]));
     body.appendChild(el('label', { class: 'fc-field', for: 'fc-size' }, ['Số thẻ mỗi lượt', sizeSel]));
     body.appendChild(el('label', { class: 'fc-field', for: 'fc-dir' }, ['Chiều học', dirSel]));
@@ -391,29 +556,24 @@
       })
     );
     body.appendChild(startBtn);
-    body.appendChild(
-      el('div', { class: 'fc-foot' }, [
-        el('span', {
-          text: storageOk
-            ? 'Tiến độ lưu trong trình duyệt này (' + studiedTotal + ' thẻ đã học trên trang).'
-            : 'Trình duyệt không cho lưu dữ liệu: tiến độ sẽ mất khi đóng trang.',
-        }),
-        clearBtn,
-      ])
-    );
+    body.appendChild(el('div', { class: 'fc-foot' }, [footText, clearBtn]));
+    refresh();
   }
 
-  function startSession(scope, size) {
-    var picked = buildSession(scope, size);
+  function startSession(scope) {
+    var cards = scopeCards(scope);
+    if (!cards) return;
+    var picked = buildSession(cards, sizeValue());
     session = {
       queue: picked.cards.slice(),
       index: 0,
       flipped: false,
       again: 0,
-      good: 0,
       seen: {},
       total: picked.cards.length,
       extra: picked.extra,
+      scope: scope,
+      mixed: scopePages(scope).length > 1,
     };
     renderCard();
   }
@@ -427,14 +587,14 @@
     var card = session.queue[session.index];
     var viToEn = (settings.direction || 'vi-en') === 'vi-en';
     var doneCount = Object.keys(session.seen).length;
-    var box = progress[card.id] ? progress[card.id].box : null;
+    var p = prog(card);
 
     var bar = el('div', { class: 'fc-bar' }, [el('i')]);
     bar.firstChild.style.width = Math.round((doneCount / session.total) * 100) + '%';
     body.appendChild(
       el('div', { class: 'fc-meta' }, [
         el('span', { text: 'Đã xong ' + doneCount + '/' + session.total + (session.extra ? ' · ôn thêm' : '') }),
-        el('span', { text: box === null ? 'Thẻ mới' : 'Hộp ' + box + '/' + MAX_BOX }),
+        el('span', { text: p ? 'Hộp ' + p.box + '/' + MAX_BOX : 'Thẻ mới' }),
       ])
     );
     body.appendChild(bar);
@@ -442,7 +602,8 @@
     var front = viToEn
       ? [el('div', { class: 'fc-prompt', text: card.meaning }), el('div', { class: 'fc-sub', text: 'Nói to cụm từ tiếng Anh, rồi đặt một câu của bạn.' })]
       : [el('div', { class: 'fc-prompt', text: card.phrase }), el('div', { class: 'fc-sub', text: 'Nghĩa là gì? Dùng trong tình huống nào?' })];
-    if (card.group) front.push(el('div', { class: 'fc-sub', text: card.group }));
+    var origin = [session.mixed || card.page !== PAGE ? sourceLabel(card.page) : '', card.group].filter(Boolean).join(' · ');
+    if (origin) front.push(el('div', { class: 'fc-sub', text: origin }));
     var cardBox = el('div', { class: 'fc-card' }, front);
     body.appendChild(cardBox);
 
@@ -501,8 +662,7 @@
       var pos = Math.min(session.index + 4, session.queue.length);
       session.queue.splice(pos, 0, card);
     } else {
-      session.good++;
-      session.seen[card.id] = true;
+      session.seen[card.page + '|' + card.id] = true;
     }
     session.index++;
     session.flipped = false;
@@ -510,14 +670,13 @@
   }
 
   function renderSummary() {
-    var s = stats(scopeValue());
+    var s = stats(scopeCards(session.scope));
     var again = el('button', { class: 'fc-primary', text: s.due || s.unseen ? 'Học lượt tiếp' : 'Ôn thêm' });
+    var scope = session.scope;
     again.addEventListener('click', function () {
-      startSession(scopeValue(), settings.size || 20);
+      startSession(scope);
     });
-    var back = el('button', { class: 'fc-danger', text: 'Về màn hình chọn' });
-    back.style.borderColor = '#cbd5e1';
-    back.style.color = '#1f2937';
+    var back = el('button', { class: 'fc-plain', text: 'Về màn hình chọn' });
     back.addEventListener('click', renderSetup);
     body.appendChild(
       el('div', { class: 'fc-summary' }, [
@@ -551,6 +710,8 @@
   var btn = el('button', { type: 'button', class: 'fc-open-btn', text: '🃏 Học flash card' });
   btn.addEventListener('click', open);
   var actions = document.querySelector('.meta-actions');
+  var anchor = document.querySelector('[data-flashcards]');
   if (actions) actions.insertBefore(btn, actions.querySelector('.print-btn'));
+  else if (anchor) anchor.appendChild(btn);
   else document.body.insertBefore(btn, document.body.firstChild);
 })();

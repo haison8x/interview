@@ -192,7 +192,7 @@
     return d.getTime();
   }
   function stats(cards) {
-    var s = { total: 0, studied: 0, due: 0, unseen: 0, mastered: 0 };
+    var s = { total: 0, studied: 0, due: 0, unseen: 0, mastered: 0, known: 0 };
     var end = endOfToday();
     cards.forEach(function (c) {
       s.total++;
@@ -202,10 +202,20 @@
         return;
       }
       s.studied++;
+      if (p.known) {
+        s.known++;
+        s.mastered++;
+        return;
+      }
       if (p.due <= end) s.due++;
       if (p.box >= 4) s.mastered++;
     });
     return s;
+  }
+  // "Đã thuộc hoàn toàn": retired cards never come back in any session.
+  function isKnown(c) {
+    var p = prog(c);
+    return !!(p && p.known);
   }
   // Interleave cards of different pages so a mixed session is not all one kind.
   function interleave(cards) {
@@ -228,6 +238,9 @@
   }
   function buildSession(cards, size) {
     var end = endOfToday();
+    cards = cards.filter(function (c) {
+      return !isKnown(c);
+    });
     var limit = size > 0 ? size : cards.length;
     var due = cards
       .filter(function (c) {
@@ -263,7 +276,11 @@
     var box = p ? p.box : 0;
     if (rating === 1) return 0;
     if (rating === 2) return Math.min(box + 1, MAX_BOX);
+    if (rating === 4) return MAX_BOX;
     return Math.min(box + 2, MAX_BOX);
+  }
+  function rateLabel(card, rating) {
+    return rating === 4 ? 'không hiện nữa' : intervalLabel(nextBox(card, rating));
   }
   function intervalLabel(box) {
     var days = INTERVALS[box];
@@ -278,6 +295,8 @@
     p.reviews++;
     if (rating === 1) p.lapses++;
     p.due = rating === 1 ? Date.now() : startOfToday() + INTERVALS[p.box] * DAY;
+    if (rating === 4) p.known = true;
+    else delete p.known;
     s[card.id] = p;
     writeJson(KEY_PREFIX + card.page, s);
   }
@@ -347,15 +366,17 @@
     '.fc-ex{font-style:italic;color:#374151}' +
     '.fc-say{background:none;border:1px solid #cbd5e1;border-radius:6px;cursor:pointer;font-size:.85rem;padding:2px 8px;margin-left:6px;vertical-align:middle}' +
     '.fc-actions{display:grid;gap:8px;margin-top:14px}' +
-    '.fc-rates{grid-template-columns:repeat(3,1fr)}' +
+    '.fc-rates{grid-template-columns:repeat(4,1fr)}' +
     '.fc-rate{padding:10px 6px;border:none;border-radius:10px;font-size:.92rem;font-weight:600;cursor:pointer;color:#fff;font-family:inherit}' +
     '.fc-rate small{display:block;font-weight:400;font-size:.75rem;opacity:.9}' +
-    '.fc-r1{background:#dc2626}.fc-r2{background:#2563eb}.fc-r3{background:#059669}' +
+    '.fc-r1{background:#dc2626}.fc-r2{background:#2563eb}.fc-r3{background:#059669}.fc-r4{background:#7c3aed}' +
+    '.fc-known{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:-8px 0 16px;font-size:.85rem;color:#5b21b6;background:#f5f3ff;border-radius:8px;padding:8px 10px}' +
+    '.fc-known button{background:none;border:1px solid #c4b5fd;color:#5b21b6;border-radius:8px;padding:4px 10px;font-size:.82rem;cursor:pointer;font-family:inherit}' +
     '.fc-kbd{font-size:.75rem;color:#6b7280;text-align:center;margin-top:10px}' +
     '.fc-summary{text-align:center}' +
     '.fc-summary .fc-big{font-size:1.4rem;font-weight:700;margin-bottom:8px}' +
     '@media print{.fc-open-btn,.fc-overlay{display:none!important}}' +
-    '@media (max-width:520px){.fc-stats{grid-template-columns:repeat(2,1fr)}}';
+    '@media (max-width:520px){.fc-stats,.fc-rates{grid-template-columns:repeat(2,1fr)}}';
   var style = document.createElement('style');
   style.textContent = css;
   document.head.appendChild(style);
@@ -463,6 +484,29 @@
     var startBtn = el('button', { class: 'fc-primary', text: 'Bắt đầu' });
     var clearBtn = el('button', { class: 'fc-danger' });
     var footText = el('span');
+    var knownText = el('span');
+    var restoreBtn = el('button', { type: 'button', class: 'fc-restore', text: 'Đưa lại vào ôn tập' });
+    var knownBox = el('div', { class: 'fc-known' }, [knownText, restoreBtn]);
+    knownBox.style.display = 'none';
+
+    restoreBtn.addEventListener('click', function () {
+      var cards = scopeCards(scopeSel.value) || [];
+      var known = cards.filter(isKnown);
+      if (!known.length) return;
+      if (!window.confirm('Đưa ' + known.length + ' thẻ "đã thuộc hoàn toàn" trở lại ôn tập? Chúng sẽ đến hạn ôn ngay.')) return;
+      var touched = {};
+      known.forEach(function (c) {
+        var p = prog(c);
+        delete p.known;
+        p.box = 4;
+        p.due = Date.now();
+        touched[c.page] = true;
+      });
+      Object.keys(touched).forEach(function (page) {
+        writeJson(KEY_PREFIX + page, store(page));
+      });
+      refresh();
+    });
 
     function refresh() {
       var sc = scopeSel.value;
@@ -477,6 +521,7 @@
 
       var cards = scopeCards(sc);
       errorBox.style.display = 'none';
+      knownBox.style.display = 'none';
       statsBox.innerHTML = '';
       if (!cards) {
         if (allState === 'error') {
@@ -498,6 +543,8 @@
         return;
       }
       var s = stats(cards);
+      knownText.textContent = s.known + ' thẻ đã thuộc hoàn toàn (không hiện trong các lượt học).';
+      knownBox.style.display = s.known ? '' : 'none';
       [
         [s.due, 'Đến hạn ôn'],
         [s.unseen, 'Chưa học'],
@@ -506,8 +553,13 @@
       ].forEach(function (x) {
         statsBox.appendChild(el('div', { class: 'fc-stat' }, [el('b', { text: String(x[0]) }), el('span', { text: x[1] })]));
       });
-      startBtn.disabled = !cards.length;
-      startBtn.textContent = s.due || s.unseen ? 'Bắt đầu (' + s.total + ' thẻ trong phạm vi)' : 'Ôn thêm (hôm nay đã ôn hết)';
+      var active = s.total - s.known;
+      startBtn.disabled = !active;
+      startBtn.textContent = !active
+        ? 'Tất cả thẻ trong phạm vi đã thuộc hoàn toàn'
+        : s.due || s.unseen
+          ? 'Bắt đầu (' + active + ' thẻ trong phạm vi)'
+          : 'Ôn thêm (hôm nay đã ôn hết)';
     }
     scopeSel.addEventListener('change', refresh);
 
@@ -543,6 +595,7 @@
     });
 
     body.appendChild(statsBox);
+    body.appendChild(knownBox);
     body.appendChild(errorBox);
     body.appendChild(el('label', { class: 'fc-field', for: 'fc-scope' }, ['Phạm vi', scopeSel]));
     body.appendChild(el('label', { class: 'fc-field', for: 'fc-size' }, ['Số thẻ mỗi lượt', sizeSel]));
@@ -569,6 +622,7 @@
       index: 0,
       flipped: false,
       again: 0,
+      known: 0,
       seen: {},
       total: picked.cards.length,
       extra: picked.extra,
@@ -634,15 +688,16 @@
       [1, 'fc-r1', 'Chưa nhớ'],
       [2, 'fc-r2', 'Nhớ'],
       [3, 'fc-r3', 'Dễ'],
+      [4, 'fc-r4', 'Đã thuộc hoàn toàn'],
     ].forEach(function (r) {
-      var b = el('button', { class: 'fc-rate ' + r[1] }, [r[2], el('small', { text: '(' + r[0] + ') ' + intervalLabel(nextBox(card, r[0])) })]);
+      var b = el('button', { class: 'fc-rate ' + r[1] }, [r[2], el('small', { text: '(' + r[0] + ') ' + rateLabel(card, r[0]) })]);
       b.addEventListener('click', function () {
         answerCard(r[0]);
       });
       rates.appendChild(b);
     });
     body.appendChild(rates);
-    body.appendChild(el('div', { class: 'fc-kbd', text: 'Phím tắt: 1 = chưa nhớ · 2 = nhớ · 3 = dễ · Esc = đóng' }));
+    body.appendChild(el('div', { class: 'fc-kbd', text: 'Phím tắt: 1 = chưa nhớ · 2 = nhớ · 3 = dễ · 4 = đã thuộc hoàn toàn · Esc = đóng' }));
     body.focus();
   }
 
@@ -663,6 +718,7 @@
       session.queue.splice(pos, 0, card);
     } else {
       session.seen[card.page + '|' + card.id] = true;
+      if (rating === 4) session.known++;
     }
     session.index++;
     session.flipped = false;
@@ -681,7 +737,11 @@
     body.appendChild(
       el('div', { class: 'fc-summary' }, [
         el('div', { class: 'fc-big', text: session.total ? 'Xong lượt này! 🎉' : 'Không có thẻ nào trong phạm vi này.' }),
-        el('p', { text: session.total + ' thẻ · ' + session.again + ' lần "chưa nhớ"' }),
+        el('p', {
+          text:
+            session.total + ' thẻ · ' + session.again + ' lần "chưa nhớ"' +
+            (session.known ? ' · ' + session.known + ' thẻ đã thuộc hoàn toàn' : ''),
+        }),
         el('p', { class: 'fc-note', text: 'Còn lại trong phạm vi: ' + s.due + ' thẻ đến hạn, ' + s.unseen + ' thẻ chưa học.' }),
       ])
     );
@@ -700,7 +760,7 @@
     if (!session.flipped && (ev.key === ' ' || ev.key === 'Enter') && session.index < session.queue.length) {
       ev.preventDefault();
       flip();
-    } else if (session.flipped && (ev.key === '1' || ev.key === '2' || ev.key === '3')) {
+    } else if (session.flipped && (ev.key === '1' || ev.key === '2' || ev.key === '3' || ev.key === '4')) {
       ev.preventDefault();
       answerCard(parseInt(ev.key, 10));
     }

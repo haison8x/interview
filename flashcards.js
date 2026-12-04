@@ -13,6 +13,8 @@
     { file: 'cum-tu-giao-tiep-b2.html', label: 'Cụm từ giao tiếp' },
     { file: 'trang-tu-b2.html', label: 'Trạng từ' },
     { file: 'collocations.html', label: 'Collocations' },
+    { file: 'det-speaking.html', label: 'DET Speaking' },
+    { file: 'det-writing.html', label: 'DET Writing' },
   ];
   var PAGE = location.pathname.split('/').pop() || 'index.html';
   var KEY_PREFIX = 'flashcards:v1:';
